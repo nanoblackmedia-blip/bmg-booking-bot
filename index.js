@@ -493,7 +493,7 @@ async function handle(phone, displayName, input, msgType) {
  
 async function sendMainMenu(phone, name) {
   await sendButtons(phone,
-    `👋 Hi ${name}! Welcome to *Nanoblack Photo | Video* by *BMG Systems* 🎓📸\n\nHair, makeup, dress, jewellery — stunning. But who's capturing it? That's where we come in! 📸✨\n\nTap below to see our packages or reserve your date! 👇`,
+    `👋 Hi ${name}! Welcome to *Nanoblack.co* 🎓📸\n\nWe're giving you the chance to book early and get a discount on any selected Matric Dance packages , valid 2027 Jan 1-31. 📸✨\n\nTap below to see our packages or reserve your date! 👇`,
     [{ id: 'menu_rates', title: '📦 View Rates' }, { id: 'menu_book', title: '📅 Make an Enquiry' }],
     BANNER_URL
   );
