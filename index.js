@@ -5,7 +5,7 @@ const { google } = require('googleapis');
 const crypto     = require('crypto');
  
 const app = express();
-app.use(express.json());
+app.use(express.json({ verify: (req, res, buf) => { req.rawBody = buf; } }));
 app.use('/rates', express.static('public/rates'));
  
 const WA_API = `https://graph.facebook.com/v19.0/${process.env.WA_PHONE_NUMBER_ID}/messages`;
@@ -95,6 +95,23 @@ const BANNER_URL = `${PUBLIC_BASE_URL}/rates/MD%20BANNER.jpg`;
  
 const BOOKING_DATE_FLOW_ID = '908090289013623';
 const ADMIN_PHONE = '27650767631';
+
+// Meta signs every webhook POST with your app secret (X-Hub-Signature-256).
+// Set META_APP_SECRET in Railway (Meta app > Settings > Basic > App secret) to
+// switch verification on. Until it is set, requests are accepted as before.
+function verifyMetaSignature(req) {
+  const secret = process.env.META_APP_SECRET;
+  if (!secret) return true;
+  const sig = req.get('x-hub-signature-256') || '';
+  const expected = 'sha256=' + crypto.createHmac('sha256', secret).update(req.rawBody || Buffer.alloc(0)).digest('hex');
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+// Meta retries webhooks that are slow to answer; remembering recent message ids
+// stops a retry from creating a duplicate booking.
+const seenMessageIds = new Set();
  
 // ─── Admin accept/decline ──────────────────────────────────────────────────────
 // Both confirmBooking/declineBooking are the single source of truth for what
@@ -123,10 +140,13 @@ async function confirmBooking(bookingId, opts) {
   const booking = rows[0];
   await pool.query('UPDATE wa_bookings SET status = ? WHERE id = ?', ['confirmed', bookingId]);
   const ref = `BMG-${String(bookingId).padStart(4, '0')}`;
-  await sendText(booking.phone, `🎉 *Booking Confirmed!*\n\nHi ${booking.client_name}, your *${booking.subtype_label}* booking for *${booking.preferred_date}* is confirmed. ✅\n\n📋 Reference: #${ref}\n\nWe can't wait to work with you! If you have any questions, just reply here.`);
-  await sendText(booking.phone, `💰 *Reserve Your Spot*\n\nA *50% deposit* is required to secure your booking.\n\n🏦 *Account name:* Black Meridian Group\n🏦 *Bank:* FNB/RMB\n🔢 *Account no.:* 63202712899\n🏢 *Branch code:* 255355\n📝 *Reference:* ${ref}\n\n⚠️ Please use the reference above so we can match your payment. Once we receive it, your spot is locked in! 🔒\n\n📞 I'll personally give you a call on our business number for a quick care call before your session.`);
+  const okConfirm = await sendText(booking.phone, `🎉 *Booking Confirmed!*\n\nHi ${booking.client_name}, your *${booking.subtype_label}* booking for *${booking.preferred_date}* is confirmed. ✅\n\n📋 Reference: #${ref}\n\nWe can't wait to work with you! If you have any questions, just reply here.`);
+  const okBank = await sendText(booking.phone, `💰 *Reserve Your Spot*\n\nA *50% deposit* is required to secure your booking.\n\n🏦 *Account name:* Black Meridian Group\n🏦 *Bank:* FNB/RMB\n🔢 *Account no.:* 63202712899\n🏢 *Branch code:* 255355\n📝 *Reference:* ${ref}\n\n⚠️ Please use the reference above so we can match your payment. Once we receive it, your spot is locked in! 🔒\n\n📞 I'll personally give you a call on our business number for a quick care call before your session.`);
+  booking.delivered = !!(okConfirm && okBank);
   if (opts.notifyAdmin !== false) {
-    await sendText(ADMIN_PHONE, `✅ Booking #BMG-${bookingId} confirmed. Client notified.`);
+    await sendText(ADMIN_PHONE, booking.delivered
+      ? `✅ Booking #BMG-${bookingId} confirmed. Client notified.`
+      : `⚠️ Booking #BMG-${bookingId} is confirmed in the system, but the WhatsApp message to the client did NOT send (WhatsApp only allows free text within 24h of their last message). Please contact them directly.`);
   }
   return booking;
 }
@@ -344,8 +364,10 @@ async function sendText(to, text) {
       messaging_product: 'whatsapp', to, type: 'text', text: { body: text },
     }, { headers: { Authorization: `Bearer ${process.env.WA_ACCESS_TOKEN}` }, timeout: WA_TIMEOUT_MS });
     console.log(`sendText OK to ${to}`);
+    return true;
   } catch(e) {
     console.error('sendText error:', e.response?.data || e.message);
+    return false;
   }
 }
  
@@ -477,7 +499,6 @@ async function handle(phone, displayName, input, msgType) {
   switch (state) {
     case 'START':          await sendMainMenu(phone, displayName); await saveSession(phone, 'MAIN_MENU', { name: displayName }); break;
     case 'MAIN_MENU':      await handleMainMenu(phone, displayName, input, data); break;
-    case 'ENTER_PACKAGE':  await handleEnterPackage(phone, input, data); break;
     case 'CHOOSE_PACKAGE': await handleChoosePackage(phone, input, data); break;
     case 'POST_RATES':     await handlePostRates(phone, displayName, input, data); break;
     case 'ENTER_DATE':     await handleDate(phone, input, data); break;
@@ -487,6 +508,7 @@ async function handle(phone, displayName, input, msgType) {
     case 'ENTER_LOCATION_OTHER': await handleLocationOther(phone, input, data); break;
     case 'CONFIRM':        await handleConfirm(phone, input, data); break;
     case 'CONFIRM_DUPLICATE': await handleConfirmDuplicate(phone, input, data); break;
+    case 'DONE':           await sendText(phone, "Thanks! Your request is with us and we'll be in touch within 24 hours. 🙏\n\nType *menu* to start a new enquiry."); break;
     default: await resetSession(phone); await sendMainMenu(phone, displayName); await saveSession(phone, 'MAIN_MENU', { name: displayName });
   }
 }
@@ -502,9 +524,9 @@ async function sendMainMenu(phone, name) {
 async function handleMainMenu(phone, displayName, input, data) {
   if (input === 'menu_rates') {
     await sendDocument(phone, RATE_SHEETS.sub_md, 'Matric Dance Rates.pdf', `Here's our ${SUBTYPE_LABEL} rate card 📄`);
-    await sleep(4000);
+    await sleep(1500);
     await sendText(phone, '📖 Take your time and browse through our packages.\n\nFound one you love? We\'d love to hear from you — sending an enquiry takes less than a minute! ✨');
-    await sleep(3000);
+    await sleep(1000);
     await sendPackageList(phone);
     await saveSession(phone, 'CHOOSE_PACKAGE', { ...data, service: 'svc_photo', service_label: SERVICE_LABEL, subtype: SUBTYPE_ID, subtype_label: SUBTYPE_LABEL });
   } else if (input === 'menu_book') {
@@ -514,13 +536,6 @@ async function handleMainMenu(phone, displayName, input, data) {
   } else {
     await sendText(phone, 'Please tap one of the buttons above, or type *menu* to start over.');
   }
-}
- 
-async function handleEnterPackage(phone, input, data) {
-  if (input.trim().length < 2) { await sendText(phone, "Please let us know which package you're interested in."); return; }
-  data.rate_package = input;
-  await sendPostRatesPrompt(phone);
-  await saveSession(phone, 'POST_RATES', data);
 }
  
 async function sendPackageList(phone) {
@@ -603,8 +618,10 @@ async function handleLocation(phone, input, data) {
     return;
   }
   data.location = loc.title;
-  await sendDocument(phone, TRAVEL_COSTS_PDF, 'Travel Costs.pdf', `Here's our travel cost guide for ${loc.title} 📄`);
-  await sendText(phone, TRAVEL_DISCLAIMER);
+  if (loc.id !== 'loc_gp') {
+    await sendDocument(phone, TRAVEL_COSTS_PDF, 'Travel Costs.pdf', `Here's our travel cost guide for ${loc.title} 📄`);
+    await sendText(phone, TRAVEL_DISCLAIMER);
+  }
   await sendConfirmSummary(phone, data);
   await saveSession(phone, 'CONFIRM', data);
 }
@@ -651,6 +668,9 @@ async function findRecentPendingBooking(phone) {
 // path below, so there's exactly one place that inserts a booking.
 async function finalizeBooking(phone, data) {
   const pool = await getDB();
+  // The package the client picked used to live only in the admin alert. Saving
+  // it into Notes puts it in the database and the sheet with no schema change.
+  if (data.rate_package) data.notes = 'Package: ' + data.rate_package;
   // notes is no longer collected from the client (see handleLocation /
   // handleLocationOther — they go straight to the confirm summary now),
   // but the column stays in this INSERT and data.notes stays in
@@ -668,7 +688,7 @@ async function finalizeBooking(phone, data) {
   try {
     await axios.post(WA_API, {
       messaging_product: 'whatsapp',
-      to: '27650767631',
+      to: ADMIN_PHONE,
       type: 'template',
       template: {
         name: 'new_booking_notification',
@@ -739,7 +759,10 @@ async function handleConfirmDuplicate(phone, input, data) {
  
 // ─── Routes ───────────────────────────────────────────────────────────────────
 app.get('/webhook', (req, res) => {
-  const { hub_mode, hub_verify_token, hub_challenge } = req.query;
+  const q = req.query;
+  const hub_mode = q['hub.mode'] || q.hub_mode;
+  const hub_verify_token = q['hub.verify_token'] || q.hub_verify_token;
+  const hub_challenge = q['hub.challenge'] || q.hub_challenge;
   if (hub_mode === 'subscribe' && hub_verify_token === process.env.WEBHOOK_VERIFY_TOKEN) {
     console.log('Webhook verified'); return res.status(200).send(hub_challenge);
   }
@@ -747,11 +770,17 @@ app.get('/webhook', (req, res) => {
 });
  
 app.post('/webhook', async (req, res) => {
+  if (!verifyMetaSignature(req)) { console.error('Webhook signature mismatch - request rejected'); return res.sendStatus(401); }
   res.sendStatus(200);
   try {
     const value   = req.body?.entry?.[0]?.changes?.[0]?.value;
     const message = value?.messages?.[0];
     if (!message) return;
+    if (message.id) {
+      if (seenMessageIds.has(message.id)) return;
+      seenMessageIds.add(message.id);
+      if (seenMessageIds.size > 2000) seenMessageIds.delete(seenMessageIds.values().next().value);
+    }
     const phone       = message.from;
     const displayName = value?.contacts?.[0]?.profile?.name || 'there';
     const msgType     = message.type;
@@ -932,6 +961,10 @@ app.post('/api/inquiries/:id/confirm', checkApiSecret, async (req, res) => {
       // The client has already been messaged and the DB already updated —
       // don't fail the whole request over the sheet mirror specifically.
       console.error('Sheet status write after confirm failed:', e.message);
+    }
+    if (!booking.delivered) {
+      res.status(502).json({ error: "Accepted, but the confirmation message could not be delivered (WhatsApp only allows free text within 24h of the client's last message)." });
+      return;
     }
     res.json({ ok: true, booking: { id: booking.id, client_name: booking.client_name } });
   } catch (e) {
